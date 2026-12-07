@@ -56,9 +56,11 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             visibility = android.view.View.GONE
         }
-        addBoost("Bersihin cache semua app") { "pm trim-caches 100G" }
-        addBoost("Optimasi app (lama, 1-5 menit)") { "cmd package compile -m speed-profile -a" }
-        addBoost("TRIM storage") { "sm fstrim" }
+        addBoost("Bersihin cache semua app", 60) {
+            "rm -rf /data/data/*/cache/* /data/data/*/code_cache/* /sdcard/Android/data/*/cache/* 2>&1; echo selesai"
+        }
+        addBoost("Optimasi app (lama, maks 10 menit)", 600) { "cmd package compile -m speed-profile -a" }
+        addBoost("TRIM storage", 120) { "sm fstrim; echo selesai" }
         addBoost("Animasi cepat 0.5x") {
             "settings put global window_animation_scale 0.5; " +
             "settings put global transition_animation_scale 0.5; " +
@@ -102,24 +104,24 @@ class MainActivity : Activity() {
         boostPanel.visibility = if (boost) android.view.View.VISIBLE else android.view.View.GONE
     }
 
-    private fun addBoost(label: String, cmd: () -> String) {
+    private fun addBoost(label: String, timeout: Long = 30, cmd: () -> String) {
         val b = Button(this).apply {
             text = label
             isAllCaps = false
-            setOnClickListener { runBoost(label, cmd()) }
+            setOnClickListener { runBoost(label, cmd(), timeout) }
         }
         boostButtons.add(b)
         boostPanel.addView(b)
     }
 
-    private fun runBoost(label: String, cmd: String) {
+    private fun runBoost(label: String, cmd: String, timeout: Long) {
         if (busy) return
         busy = true
         boostButtons.forEach { it.isEnabled = false }
         val before = freeGb()
         logTv.text = "Jalan: $label ...\nJangan tutup app.\n"
         thread {
-            val out = runSu(cmd).trim().ifEmpty { "(tanpa output)" }
+            val out = runSu(cmd, timeout).trim().ifEmpty { "(tanpa output)" }
             val after = freeGb()
             ui.post {
                 logTv.text = "$label\n\n$out\n\nStorage sisa: %.2f GB -> %.2f GB".format(before, after)
@@ -151,13 +153,21 @@ class MainActivity : Activity() {
         ui.postDelayed({ loop() }, 2000)
     }
 
-    private fun runSu(cmd: String): String {
+    private fun runSu(cmd: String, timeoutSec: Long = 30): String {
         return try {
             val p = ProcessBuilder("su", "-c", "unset LD_PRELOAD LD_LIBRARY_PATH; $cmd")
                 .redirectErrorStream(true).start()
-            val out = p.inputStream.bufferedReader().readText()
-            p.waitFor()
-            out
+            val sb = StringBuffer()
+            val reader = thread {
+                try { p.inputStream.bufferedReader().forEachLine { sb.appendLine(it) } } catch (_: Exception) {}
+            }
+            val done = p.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
+            if (!done) {
+                p.destroyForcibly()
+                sb.appendLine("\n[TIMEOUT ${timeoutSec}s] perintah dihentikan.")
+            }
+            reader.join(1000)
+            sb.toString()
         } catch (e: Exception) {
             "Gagal: ${e.message}"
         }
