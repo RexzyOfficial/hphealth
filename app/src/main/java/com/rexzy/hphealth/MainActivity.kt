@@ -3,12 +3,13 @@ package com.rexzy.hphealth
 import android.app.Activity
 import android.app.ActivityManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
-import android.view.Gravity
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -19,9 +20,13 @@ class MainActivity : Activity() {
 
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var tv: TextView
+    private lateinit var logTv: TextView
+    private lateinit var boostPanel: LinearLayout
+    private val boostButtons = mutableListOf<Button>()
     private var running = false
+    private var showBoost = false
+    private var busy = false
 
-    // Satu kali `su`, baca semua file sysfs sekaligus
     private val script = """
         cd /sys/class/power_supply/battery
         for f in capacity temp voltage_now current_now battery_cycle health status; do
@@ -34,18 +39,94 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        tv = TextView(this).apply {
-            textSize = 17f
-            setTextColor(Color.WHITE)
-            setPadding(48, 96, 48, 48)
-            gravity = Gravity.START
-            typeface = android.graphics.Typeface.MONOSPACE
+
+        val tabs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(24, 72, 24, 0)
+        }
+        val tabMon = tabButton("Monitor") { setTab(false) }
+        val tabBoost = tabButton("Boost") { setTab(true) }
+        tabs.addView(tabMon, LinearLayout.LayoutParams(0, -2, 1f))
+        tabs.addView(tabBoost, LinearLayout.LayoutParams(0, -2, 1f))
+
+        tv = mono(17f)
+        logTv = mono(14f).apply { text = "Pilih aksi di atas.\n" }
+
+        boostPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = android.view.View.GONE
+        }
+        addBoost("Bersihin cache semua app") { "pm trim-caches 100G" }
+        addBoost("Optimasi app (lama, 1-5 menit)") { "cmd package compile -m speed-profile -a" }
+        addBoost("TRIM storage") { "sm fstrim" }
+        addBoost("Animasi cepat 0.5x") {
+            "settings put global window_animation_scale 0.5; " +
+            "settings put global transition_animation_scale 0.5; " +
+            "settings put global animator_duration_scale 0.5; echo selesai"
+        }
+        addBoost("Animasi normal 1x") {
+            "settings put global window_animation_scale 1; " +
+            "settings put global transition_animation_scale 1; " +
+            "settings put global animator_duration_scale 1; echo selesai"
+        }
+        boostPanel.addView(logTv)
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 24, 24, 48)
+            addView(tv)
+            addView(boostPanel)
         }
         val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#101418"))
-            addView(ScrollView(this@MainActivity).apply { addView(tv) })
+            addView(tabs)
+            addView(ScrollView(this@MainActivity).apply { addView(content) })
         }
         setContentView(root)
+    }
+
+    private fun mono(size: Float) = TextView(this).apply {
+        textSize = size
+        setTextColor(Color.WHITE)
+        setPadding(24, 24, 24, 24)
+        typeface = Typeface.MONOSPACE
+    }
+
+    private fun tabButton(label: String, onClick: () -> Unit) =
+        Button(this).apply { text = label; setOnClickListener { onClick() } }
+
+    private fun setTab(boost: Boolean) {
+        showBoost = boost
+        tv.visibility = if (boost) android.view.View.GONE else android.view.View.VISIBLE
+        boostPanel.visibility = if (boost) android.view.View.VISIBLE else android.view.View.GONE
+    }
+
+    private fun addBoost(label: String, cmd: () -> String) {
+        val b = Button(this).apply {
+            text = label
+            isAllCaps = false
+            setOnClickListener { runBoost(label, cmd()) }
+        }
+        boostButtons.add(b)
+        boostPanel.addView(b)
+    }
+
+    private fun runBoost(label: String, cmd: String) {
+        if (busy) return
+        busy = true
+        boostButtons.forEach { it.isEnabled = false }
+        val before = freeGb()
+        logTv.text = "Jalan: $label ...\nJangan tutup app.\n"
+        thread {
+            val out = runSu(cmd).trim().ifEmpty { "(tanpa output)" }
+            val after = freeGb()
+            ui.post {
+                logTv.text = "$label\n\n$out\n\nStorage sisa: %.2f GB -> %.2f GB".format(before, after)
+                boostButtons.forEach { it.isEnabled = true }
+                busy = false
+            }
+        }
     }
 
     override fun onResume() {
@@ -61,26 +142,37 @@ class MainActivity : Activity() {
 
     private fun loop() {
         if (!running) return
-        thread {
-            val text = buildReport()
-            ui.post { tv.text = text }
+        if (!showBoost) {
+            thread {
+                val text = buildReport()
+                ui.post { tv.text = text }
+            }
         }
         ui.postDelayed({ loop() }, 2000)
     }
 
-    private fun readSysfs(): Map<String, String> {
+    private fun runSu(cmd: String): String {
         return try {
-            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", script))
+            val p = ProcessBuilder("su", "-c", "unset LD_PRELOAD LD_LIBRARY_PATH; $cmd")
+                .redirectErrorStream(true).start()
             val out = p.inputStream.bufferedReader().readText()
             p.waitFor()
-            out.lines().mapNotNull {
-                val i = it.indexOf('=')
-                if (i > 0) it.substring(0, i) to it.substring(i + 1).trim() else null
-            }.toMap()
+            out
         } catch (e: Exception) {
-            emptyMap()
+            "Gagal: ${e.message}"
         }
     }
+
+    private fun readSysfs(): Map<String, String> {
+        val out = runSu(script)
+        return out.lines().mapNotNull {
+            val i = it.indexOf('=')
+            if (i > 0) it.substring(0, i) to it.substring(i + 1).trim() else null
+        }.toMap()
+    }
+
+    private fun freeGb(): Double =
+        StatFs(Environment.getDataDirectory().path).availableBytes / 1073741824.0
 
     private fun buildReport(): String {
         val d = readSysfs()
@@ -91,7 +183,6 @@ class MainActivity : Activity() {
             sb.appendLine("Akses root gagal / ditolak.")
             sb.appendLine("Kasih izin root di Magisk lalu buka ulang.\n")
         } else {
-            val cap = d["capacity"]
             val tempC = d["temp"]?.toDoubleOrNull()?.div(10)
             val volt = d["voltage_now"]?.toDoubleOrNull()?.div(1_000_000)
             val curRaw = d["current_now"]?.toDoubleOrNull()
@@ -99,7 +190,7 @@ class MainActivity : Activity() {
             val cyc = d["battery_cycle"]
 
             sb.appendLine("-- BATERAI --")
-            sb.appendLine("Level   : ${cap ?: "?"}%")
+            sb.appendLine("Level   : ${d["capacity"] ?: "?"}%")
             sb.appendLine("Status  : ${d["status"] ?: "?"}")
             sb.appendLine("Health  : ${d["health"] ?: "?"}")
             sb.appendLine("Suhu    : ${tempC?.let { "%.1f".format(it) + "°C" + flag(it, 40.0, 45.0) } ?: "?"}")
@@ -124,10 +215,8 @@ class MainActivity : Activity() {
         sb.appendLine("Terpakai: $usedMb / $totalMb MB (${usedMb * 100 / totalMb}%)\n")
 
         val st = StatFs(Environment.getDataDirectory().path)
-        val totalGb = st.totalBytes / 1073741824.0
-        val freeGb = st.availableBytes / 1073741824.0
         sb.appendLine("-- STORAGE --")
-        sb.appendLine("Sisa    : %.1f / %.1f GB".format(freeGb, totalGb))
+        sb.appendLine("Sisa    : %.1f / %.1f GB".format(st.availableBytes / 1073741824.0, st.totalBytes / 1073741824.0))
         return sb.toString()
     }
 
