@@ -56,9 +56,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             visibility = android.view.View.GONE
         }
-        addBoost("Bersihin cache semua app", 60) {
-            "rm -rf /data/data/*/cache/* /data/data/*/code_cache/* /sdcard/Android/data/*/cache/* 2>&1; echo selesai"
-        }
+        addBoost("Bersihin cache semua app", 300) { "pm trim-caches 100G; echo selesai" }
         addBoost("Optimasi app (lama, maks 10 menit)", 600) { "cmd package compile -m speed-profile -a" }
         addBoost("TRIM storage", 120) { "sm fstrim; echo selesai" }
         addBoost("Animasi cepat 0.5x") {
